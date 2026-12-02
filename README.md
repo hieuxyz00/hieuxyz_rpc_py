@@ -18,6 +18,8 @@
 
 ## Installation
 
+See [API reference](docs/api.md) for options, images and shutdown.
+
 Install using pip:
 
 ```bash
@@ -34,47 +36,49 @@ import os
 import time
 from hieuxyz_rpc import Client, ClientOptions, logger
 
+
 async def main():
     token = "YOUR_DISCORD_USER_TOKEN"
 
     # Initialize Client
-    client = Client(ClientOptions(
-        token=token,
-        always_reconnect=True
-    ))
+    client = Client(ClientOptions(token=token, always_reconnect=True))
 
     # Connect to Gateway
     await client.run()
 
     # Configure RPC
-    (client.rpc
-        .set_name('Visual Studio Code')
-        .set_details('Editing main.py')
-        .set_state('Workspace: hieuxyz-rpc')
-        .set_platform('desktop')
-        .set_type(0) # Playing
+    (
+        client.rpc.set_name("Visual Studio Code")
+        .set_details("Editing main.py")
+        .set_state("Workspace: hieuxyz-rpc")
+        .set_platform("desktop")
+        .set_type(0)  # Playing
         .set_timestamps(int(time.time() * 1000))
         .set_party(1, 5)
-        .set_application_id('914622396630175855')
-        .set_large_image('python_icon', 'Python')
-        .set_small_image('vscode', 'VS Code')
-        .set_buttons([
-            { 'label': 'View on GitHub', 'url': 'https://github.com/hieuxyz00/hieuxyz_rpc' },
-            { 'label': 'View on PyPI', 'url': 'https://pypi.org/project/hieuxyz-rpc/' },
-        ]))
+        .set_application_id("914622396630175855")
+        .set_large_image("python_icon", "Python")
+        .set_small_image("vscode", "VS Code")
+        .set_buttons(
+            [
+                {"label": "View on GitHub", "url": "https://github.com/hieuxyz00/hieuxyz_rpc"},
+                {"label": "View on PyPI", "url": "https://pypi.org/project/hieuxyz-rpc/"},
+            ]
+        )
+    )
 
     # Send update to Discord
     await client.rpc.build()
-    logger.info('Rich Presence updated!')
+    logger.info("Rich Presence updated!")
 
     # Keep the script running
     try:
         while True:
             await asyncio.sleep(3600)
-    except KeyboardInterrupt:
-        client.close(True)
+    finally:
+        await client.close(True)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     asyncio.run(main())
 ```
 
@@ -87,14 +91,12 @@ You can make it appear as though you are using Discord from a different device (
 ```python
 from hieuxyz_rpc import Client, ClientOptions
 
-client = Client(ClientOptions(
-    token="YOUR_TOKEN",
-    properties={
-        "os": "Android",
-        "browser": "Discord Android",
-        "device": "Android16"
-    }
-))
+client = Client(
+    ClientOptions(
+        token="YOUR_TOKEN",
+        properties={"os": "Android", "browser": "Discord Android", "device": "Android16"},
+    )
+)
 ```
 
 ### Multi-RPC
@@ -103,14 +105,13 @@ You can display multiple statuses at once (e.g. Playing a game AND Listening to 
 
 ```python
 # Update default RPC
-client.rpc.set_name("Coding").set_type(0) # Playing
+client.rpc.set_name("Coding").set_type(0)  # Playing
 
 # Create a second RPC instance
 music_rpc = client.create_rpc()
-music_rpc.set_name("Spotify") \
-         .set_details("Listening to Lo-Fi") \
-         .set_type(2) \
-         .set_application_id("12345678901234567") # Must use a different App ID
+music_rpc.set_name("Spotify").set_details("Listening to Lo-Fi").set_type(2).set_application_id(
+    "12345678901234567"
+)  # Must use a different App ID
 
 # Send all activities
 await client.rpc.build()
@@ -124,7 +125,8 @@ await client.rpc.build()
 - `await client.run()`: Connects to Discord Gateway.
 - `client.rpc`: Access the default `HieuxyzRPC` builder.
 - `client.create_rpc()`: Creates a new `HieuxyzRPC` instance.
-- `client.close(force: bool)`: Closes the connection.
+- `client.remove_rpc(instance)`: Removes and destroys one builder.
+- `await client.close(force: bool)`: Closes the connection and HTTP session. The method returns a scheduled task, so existing fire-and-forget calls still work; awaiting is recommended.
 
 ### Class `HieuxyzRPC`
 
@@ -134,7 +136,7 @@ Builder class for Rich Presence. Methods are chainable.
 - `.set_details(str)`: Activity details.
 - `.set_state(str)`: Activity state.
 - `.set_status(str)`: Sets the user's presence status ('online' | 'dnd' | 'idle' | 'invisible' | 'offline').
-- `.set_type(int | str)`: 0/playing, 1/streaming, 2/listening, 3/watching, 5/competing.
+- `.set_type(int | str)`: 0/playing, 1/streaming, 2/listening, 3/watching, 4/custom, 5/competing.
 - `.set_timestamps(start, end)`: Unix timestamps in ms.
 - `.set_party(current, max, id)`: Set party size and ID.
 - `.set_large_image(source, text)`: `source` can be URL, Asset Key, or `RpcImage`.

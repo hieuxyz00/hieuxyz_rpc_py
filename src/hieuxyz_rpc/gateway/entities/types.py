@@ -1,5 +1,16 @@
 from enum import IntEnum, IntFlag
-from typing import TypedDict, Optional, List, Dict, Any, Union
+from typing import Any, Literal, TypedDict
+
+PresenceStatus = Literal["online", "dnd", "idle", "invisible", "offline"]
+DiscordPlatform = Literal["desktop", "android", "ios", "samsung", "xbox", "ps4", "ps5", "embedded"]
+
+
+class ActivityButton(TypedDict):
+    """A button label and its destination URL; up to two buttons are sent."""
+
+    label: str
+    url: str
+
 
 class ActivityType(IntEnum):
     Playing = 0
@@ -8,6 +19,7 @@ class ActivityType(IntEnum):
     Watching = 3
     Custom = 4
     Competing = 5
+
 
 class UserFlags(IntFlag):
     STAFF = 1 << 0
@@ -26,6 +38,7 @@ class UserFlags(IntFlag):
     BOT_HTTP_INTERACTIONS = 1 << 19
     ACTIVE_DEVELOPER = 1 << 22
 
+
 class ActivityFlags(IntFlag):
     INSTANCE = 1 << 0
     JOIN = 1 << 1
@@ -34,86 +47,95 @@ class ActivityFlags(IntFlag):
     SYNC = 1 << 4
     PLAY = 1 << 5
 
+
 class DiscordUser(TypedDict, total=False):
     """
     Represents a Discord User structure from the Gateway.
     Using total=False to allow optional fields without strict checks at runtime.
     """
+
     id: str
     username: str
     discriminator: str
-    global_name: Optional[str]
-    avatar: Optional[str]
-    bot: Optional[bool]
-    system: Optional[bool]
-    mfa_enabled: Optional[bool]
-    banner: Optional[str]
-    accent_color: Optional[int]
-    locale: Optional[str]
-    verified: Optional[bool]
-    email: Optional[str]
-    flags: Optional[int]
-    premium_type: Optional[int]  # 0: None, 1: Nitro Classic, 2: Nitro, 3: Nitro Basic
-    public_flags: Optional[int]
-    bio: Optional[str]
-    phone: Optional[str]
-    nsfw_allowed: Optional[bool]
-    pronouns: Optional[str]
-    mobile: Optional[bool]
-    desktop: Optional[bool]
-    clan: Optional[Dict[str, Any]]
-    primary_guild: Optional[Dict[str, Any]]
-    purchased_flags: Optional[int]
-    premium_usage_flags: Optional[int]
-    premium: Optional[bool]
-    premium_state: Optional[Dict[str, Any]]
-    avatar_decoration_data: Optional[Dict[str, Any]]
-    collectibles: Optional[Dict[str, Any]]
-    display_name_styles: Optional[Dict[str, Any]]
-    banner_color: Optional[str]
-    age_verification_status: Optional[int]
+    global_name: str | None
+    avatar: str | None
+    bot: bool | None
+    system: bool | None
+    mfa_enabled: bool | None
+    banner: str | None
+    accent_color: int | None
+    locale: str | None
+    verified: bool | None
+    email: str | None
+    flags: int | None
+    premium_type: int | None  # 0: None, 1: Nitro Classic, 2: Nitro, 3: Nitro Basic
+    public_flags: int | None
+    bio: str | None
+    phone: str | None
+    nsfw_allowed: bool | None
+    pronouns: str | None
+    mobile: bool | None
+    desktop: bool | None
+    clan: dict[str, Any] | None
+    primary_guild: dict[str, Any] | None
+    purchased_flags: int | None
+    premium_usage_flags: int | None
+    premium: bool | None
+    premium_state: dict[str, Any] | None
+    avatar_decoration_data: dict[str, Any] | None
+    collectibles: dict[str, Any] | None
+    display_name_styles: dict[str, Any] | None
+    banner_color: str | None
+    age_verification_status: int | None
+
 
 class ActivityParty(TypedDict, total=False):
-    id: Optional[str]
-    size: Optional[List[int]]  # [current, max]
+    id: str | None
+    size: list[int] | None  # [current, max]
+
 
 class ActivityTimestamps(TypedDict, total=False):
-    start: Optional[int]
-    end: Optional[int]
+    start: int | None
+    end: int | None
+
 
 class ActivityAssets(TypedDict, total=False):
-    large_image: Optional[str]
-    large_text: Optional[str]
-    small_image: Optional[str]
-    small_text: Optional[str]
+    large_image: str | None
+    large_text: str | None
+    small_image: str | None
+    small_text: str | None
+
 
 class ActivitySecrets(TypedDict, total=False):
-    join: Optional[str]
-    spectate: Optional[str]
-    match: Optional[str]
+    join: str | None
+    spectate: str | None
+    match: str | None
+
 
 class ActivityMetadata(TypedDict, total=False):
-    button_urls: Optional[List[str]]
+    button_urls: list[str] | None
+
 
 class Activity(TypedDict, total=False):
     name: str
     type: int
-    application_id: Optional[str]
-    details: Optional[str]
-    state: Optional[str]
-    platform: Optional[str]
-    instance: Optional[bool]
-    flags: Optional[int]
-    sync_id: Optional[str]
-    party: Optional[ActivityParty]
-    timestamps: Optional[ActivityTimestamps]
-    assets: Optional[ActivityAssets]
-    secrets: Optional[ActivitySecrets]
-    buttons: Optional[List[str]]
-    metadata: Optional[ActivityMetadata]
+    application_id: str | None
+    details: str | None
+    state: str | None
+    platform: str | None
+    instance: bool | None
+    flags: int | None
+    sync_id: str | None
+    party: ActivityParty | None
+    timestamps: ActivityTimestamps | None
+    assets: ActivityAssets | None
+    secrets: ActivitySecrets | None
+    buttons: list[str] | None
+    metadata: ActivityMetadata | None
+
 
 class PresenceUpdatePayload(TypedDict):
     since: int
-    activities: List[Activity]
-    status: str # 'online' | 'dnd' | 'idle' | 'invisible' | 'offline'
+    activities: list[Activity]
+    status: PresenceStatus
     afk: bool

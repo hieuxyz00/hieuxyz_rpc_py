@@ -1,299 +1,331 @@
 import asyncio
 import json
-import zlib
+import math
 import random
+import zlib
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
 import aiohttp
-from typing import Optional, Dict, Any
+
 from ..utils.logger import logger
-from .entities.identify import get_identify_payload, ClientProperties
+from .entities.identify import ClientProperties, get_identify_payload
 from .entities.opcode import OpCode
-from .entities.types import DiscordUser
+from .entities.types import DiscordUser, PresenceUpdatePayload
+
+
+class GatewayError(ConnectionError):
+    """A terminal gateway error (for example invalid authentication)."""
+
 
 class DiscordWebSocketOptions:
-    def __init__(self, always_reconnect: bool, properties: Optional[ClientProperties], connection_timeout: int):
+    """Gateway settings. Timeout is in milliseconds; retry delays are in seconds."""
+
+    def __init__(
+        self,
+        always_reconnect: bool = False,
+        properties: ClientProperties | None = None,
+        connection_timeout: int = 30000,
+        gateway_url: str = "wss://gateway.discord.gg/",
+        reconnect_delay: float = 5.0,
+        max_reconnect_delay: float = 60.0,
+    ) -> None:
+        if (
+            not all(
+                math.isfinite(value)
+                for value in (connection_timeout, reconnect_delay, max_reconnect_delay)
+            )
+            or connection_timeout <= 0
+            or reconnect_delay < 0
+            or max_reconnect_delay < reconnect_delay
+        ):
+            raise ValueError("Invalid gateway timeout or reconnect delay")
         self.always_reconnect = always_reconnect
         self.properties = properties
         self.connection_timeout = connection_timeout
+        self.gateway_url = gateway_url
+        self.reconnect_delay = reconnect_delay
+        self.max_reconnect_delay = max_reconnect_delay
+
 
 class DiscordWebSocket:
+    """Manage Discord Gateway authentication, heartbeats and session resumption.
+
+    One supervisor owns all connection attempts, retries and heartbeat tasks.
     """
-    Manage WebSocket connections to Discord Gateway.
-    Handles low-level operations like heartbeating, identifying, and resuming.
-    """
+
+    MAX_PAYLOAD = 8 * 1024 * 1024
+    FATAL_CODES = {4004, 4010, 4011, 4012, 4013, 4014}
+
     def __init__(self, token: str, options: DiscordWebSocketOptions):
-        if not self._is_token_valid(token):
-            raise ValueError('Invalid token provided.')
-        
+        if len(token.split(".")) < 3:
+            raise ValueError("Invalid token provided.")
         self.token = token
         self.options = options
-        self.ws: Optional[aiohttp.ClientWebSocketResponse] = None
-        self.session: Optional[aiohttp.ClientSession] = None
-        self.sequence: Optional[int] = None
-        self.heartbeat_task: Optional[asyncio.Task] = None
-        self.listen_task: Optional[asyncio.Task] = None
-        self.heartbeat_interval_value: int = 0
-        self.session_id: Optional[str] = None
-        self.resume_gateway_url: Optional[str] = None
+        self.ws: aiohttp.ClientWebSocketResponse | None = None
+        self.session: aiohttp.ClientSession | None = None
+        self.sequence: int | None = None
+        self.session_id: str | None = None
+        self.resume_gateway_url: str | None = None
+        self.user: DiscordUser | None = None
+        self.heartbeat_task: asyncio.Task[None] | None = None
+        self.listen_task: asyncio.Task[None] | None = None
         self.is_reconnecting = False
         self.permanent_close = False
-        self.connect_timeout_task: Optional[asyncio.Task] = None
         self.last_heartbeat_ack = True
-        self.user: Optional[DiscordUser] = None
-        self.ready_future = asyncio.Future()
+        self.heartbeat_interval_value = 0
+        self._ready_future: asyncio.Future[DiscordUser] | None = None
         self._buffer = bytearray()
         self._zlib = zlib.decompressobj()
+        self._presence: PresenceUpdatePayload | None = None
+        self._session_ready = False
+        self._deadline: asyncio.Timeout | None = None
+        self._close_code: int | None = None
+        self._retry_floor = 0.0
 
-    def _reset_ready_future(self):
-        self.ready_future = asyncio.Future()
+    @property
+    def ready_future(self) -> asyncio.Future[DiscordUser]:
+        """Resolve with the logged-in user on READY; fail on a terminal startup error."""
+        # Construction before asyncio.run() must not bind a future to the wrong loop.
+        if self._ready_future is None:
+            self._ready_future = asyncio.get_running_loop().create_future()
+        return self._ready_future
 
-    def _is_token_valid(self, token: str) -> bool:
-        return len(token.split('.')) >= 3
+    @staticmethod
+    def _gateway_url(url: str) -> str:
+        parts = urlsplit(url)
+        params = dict(parse_qsl(parts.query))
+        params.update(v="10", encoding="json", compress="zlib-stream")
+        return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", urlencode(params), ""))
 
-    async def _force_teardown(self):
-        if self.session and not self.session.closed:
-            await self.session.close()
+    async def connect(self) -> None:
+        """Start connecting, resuming an existing session when possible.
 
-    async def connect(self):
+        Repeated calls while connecting or connected reuse the same supervisor.
+        Await ``ready_future`` to wait for authentication.
         """
-        Initiate connection to Discord Gateway.
-        """
-        if self.is_reconnecting:
-            logger.info('Connection attempt aborted: reconnection already in progress.')
+        if self.listen_task and not self.listen_task.done():
             return
         self.permanent_close = False
-        self.is_reconnecting = True
-        self._reset_ready_future()
-        if self.session and not self.session.closed:
-            await self.session.close()
-        url = self.resume_gateway_url or 'wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream'
-        logger.info(f"Attempting to connect to {url}...")
-        self.session = aiohttp.ClientSession()
-        
+        if self._ready_future is not None and self._ready_future.done():
+            self._ready_future = None
+        _ = self.ready_future
+        self.listen_task = asyncio.create_task(self._run(), name="rpc-gateway")
+
+    async def _run(self) -> None:
+        delay = self.options.reconnect_delay
         try:
-            async def _connect_with_timeout():
+            while not self.permanent_close:
+                code = 1006  # EOF, DNS and transport failures are never normal closes.
+                self.is_reconnecting = True
+                self._session_ready = False
+                self._close_code = None
+                self._retry_floor = 0.0
+                self._buffer.clear()
+                self._zlib = zlib.decompressobj()
                 try:
-                    self.ws = await self.session.ws_connect(url, heartbeat=30.0)
-                    logger.info(f"Successfully connected to Discord Gateway at {url}.")
+                    async with aiohttp.ClientSession() as session:
+                        self.session = session
+                        async with asyncio.timeout(
+                            self.options.connection_timeout / 1000
+                        ) as deadline:
+                            self._deadline = deadline
+                            url = self._gateway_url(
+                                self.resume_gateway_url or self.options.gateway_url
+                            )
+                            self.ws = await session.ws_connect(url, max_msg_size=self.MAX_PAYLOAD)
+                            self.is_reconnecting = False
+                            await self._listen()
+                            code = self._close_code or self.ws.close_code or 1006
+                except (
+                    aiohttp.ClientError,
+                    OSError,
+                    TimeoutError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    zlib.error,
+                ) as error:
+                    logger.warn(f"Gateway connection failed: {error}")
+                finally:
+                    await self._cleanup_heartbeat()
+                    self.ws = None
+                    self.session = None
+                    self._deadline = None
                     self.is_reconnecting = False
-                except Exception as e:
-                    logger.error(f"WebSocket Connection Error: {e}")
-                    raise
-            await asyncio.wait_for(_connect_with_timeout(), timeout=self.options.connection_timeout / 1000)
-            if self.listen_task:
-                self.listen_task.cancel()
-            self.listen_task = asyncio.create_task(self._listen())
-        except asyncio.TimeoutError:
-            logger.error('Connection timed out. Terminating connection attempt.')
-            await self._force_teardown()
-        except Exception as e:
-            if not self.is_reconnecting:
-                 logger.error(f"Connection failed: {e}")
-            await self._force_teardown()
 
-    async def _listen(self):
-        """Listen for msg from WebSocket."""
-        if not self.ws: return
-        try:
-            async for msg in self.ws:
-                if msg.type == aiohttp.WSMsgType.BINARY:
-                    self._buffer.extend(msg.data)
-                    if len(self._buffer) < 4 or self._buffer[-4:] != b'\x00\x00\xff\xff':
-                        continue
-                    
-                    try:
-                        decompressed_data = self._zlib.decompress(self._buffer)
-                        decompressed_data = decompressed_data.decode('utf-8')
-                        self._buffer = bytearray()
-                        payload = json.loads(decompressed_data)
-                        await self._on_message(payload)
-                    except Exception as e:
-                        logger.error(f"Decompression/Parse Error: {e}")
-                        self._buffer = bytearray()
-                        self._zlib = zlib.decompressobj()
-                elif msg.type == aiohttp.WSMsgType.TEXT:
-                     payload = json.loads(msg.data)
-                     await self._on_message(payload)
-                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                if code in (4007, 4009):
+                    self._clear_session()
+                if self.permanent_close:
                     break
-        except Exception as e:
-            # logger.error(f"Error in listen loop: {e}")
-            pass
+                if not self._should_reconnect(code):
+                    if not self.ready_future.done():
+                        self.ready_future.set_exception(
+                            GatewayError(f"Gateway closed with code {code}")
+                        )
+                    break
+                if self._session_ready:
+                    delay = self.options.reconnect_delay
+                await asyncio.sleep(max(delay, self._retry_floor))
+                delay = min(
+                    self.options.max_reconnect_delay, max(delay * 2, self.options.reconnect_delay)
+                )
         finally:
-            close_code = self.ws.close_code or 1000
-            if not self.ws.closed:
-                 logger.warn(f"Connection closed: {close_code}")
-            await self._handle_close(close_code)
+            self.is_reconnecting = False
+            await self._cleanup_heartbeat()
+            if self._ready_future is not None and not self._ready_future.done():
+                self._ready_future.cancel()
 
-    async def _handle_close(self, code: int):
-        self._cleanup_heartbeat()
-        self.is_reconnecting = False
-        self._buffer = bytearray()
-        self._zlib = zlib.decompressobj()
-
-        if code in [4004, 4999]:
-            self.session_id = None
-            self.sequence = None
-            self.resume_gateway_url = None
-        
-        if self.permanent_close:
-            logger.info('Connection permanently closed by client. Not reconnecting.')
-            if self.session: await self.session.close()
+    async def _listen(self) -> None:
+        """Read and decode text events and bounded zlib-stream packets."""
+        if self.ws is None:
             return
+        async for msg in self.ws:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                await self._on_message(json.loads(msg.data))
+            elif msg.type == aiohttp.WSMsgType.BINARY:
+                self._buffer.extend(msg.data)
+                if len(self._buffer) > self.MAX_PAYLOAD:
+                    raise ValueError("Compressed gateway payload too large")
+                while (end := self._buffer.find(b"\x00\x00\xff\xff")) >= 0:
+                    packet = bytes(self._buffer[: end + 4])
+                    del self._buffer[: end + 4]
+                    raw = self._zlib.decompress(packet, self.MAX_PAYLOAD + 1)
+                    if len(raw) > self.MAX_PAYLOAD or self._zlib.unconsumed_tail:
+                        raise ValueError("Gateway payload too large")
+                    await self._on_message(json.loads(raw))
+            elif msg.type == aiohttp.WSMsgType.ERROR:
+                raise aiohttp.ClientConnectionError(str(self.ws.exception()))
 
-        if self._should_reconnect(code):
-            logger.info('Attempting to reconnect in 5 seconds...')
-            if self.session: await self.session.close()
-            await asyncio.sleep(5)
-            await self.connect()
-        else:
-            logger.info('Not attempting to reconnect based on close code and client options.')
-            if self.session: await self.session.close()
+    def _clear_session(self) -> None:
+        self.session_id = None
+        self.sequence = None
+        self.resume_gateway_url = None
 
-    async def _on_message(self, payload: Dict[str, Any]):
-        op = payload.get('op')
-        d = payload.get('d')
-        s = payload.get('s')
-        t = payload.get('t')
-
-        if s:
-            self.sequence = s
-
+    async def _on_message(self, payload: dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            raise ValueError("Gateway payload must be an object")
+        op = payload.get("op")
+        d: Any = payload.get("d")
+        if payload.get("s") is not None:
+            self.sequence = payload["s"]
         if op == OpCode.HELLO:
-            self.heartbeat_interval_value = d['heartbeat_interval']
-            logger.info(f"Received HELLO. Setting heartbeat interval to {self.heartbeat_interval_value}ms.")
-            self._start_heartbeating()
-            
-            if self.session_id and self.sequence:
+            self.heartbeat_interval_value = d["heartbeat_interval"]
+            if (
+                not math.isfinite(self.heartbeat_interval_value)
+                or self.heartbeat_interval_value <= 0
+            ):
+                raise ValueError("Invalid heartbeat interval")
+            await self._start_heartbeating()
+            if self.session_id and self.sequence is not None:
                 await self._resume()
             else:
                 await self._identify()
-
-        elif op == OpCode.DISPATCH:
-            if t == 'READY':
-                self.session_id = d['session_id']
-                self.resume_gateway_url = d['resume_gateway_url'].rstrip('/') + '/?v=10&encoding=json&compress=zlib-stream'
-                self.user = d['user'] 
-                
-                logger.info(f"Session READY. Session ID: {self.session_id}. Resume URL set.")
-                if not self.ready_future.done():
-                    self.ready_future.set_result(self.user)
-            elif t == 'RESUMED':
-                logger.info('The session has been successfully resumed.')
-                if self.user and not self.ready_future.done():
-                    self.ready_future.set_result(self.user)
-
+        elif op == OpCode.DISPATCH and payload.get("t") in ("READY", "RESUMED"):
+            if payload["t"] == "READY":
+                self.session_id = d["session_id"]
+                self.resume_gateway_url = d.get("resume_gateway_url") or self.options.gateway_url
+                self.user = d["user"]
+            self._session_ready = True
+            if self._deadline:
+                self._deadline.reschedule(None)
+            if not self.ready_future.done() and self.user is not None:
+                self.ready_future.set_result(self.user)
+            if self._presence is not None:
+                await self._send_json({"op": OpCode.PRESENCE_UPDATE, "d": self._presence})
         elif op == OpCode.HEARTBEAT_ACK:
-            logger.info('Heartbeat acknowledged.')
             self.last_heartbeat_ack = True
-
-        elif op == OpCode.INVALID_SESSION:
-            logger.warn(f"Received INVALID_SESSION. Resumable: {d}")
-            if d:
-                if self.ws: await self.ws.close(code=4000, message=b'Invalid session, attempting to resume.')
-            else:
-                self.session_id = None
-                self.sequence = None
-                if self.ws: await self.ws.close(code=4004, message=b'Invalid session, starting a new session.')
-
-        elif op == OpCode.RECONNECT:
-            logger.info('Gateway requested RECONNECT. Closing to reconnect and resume.')
-            if self.ws: await self.ws.close(code=4000, message=b'Gateway requested reconnect.')
-        
         elif op == OpCode.HEARTBEAT:
-            await self._send_heartbeat()
+            await self._send_heartbeat(track_ack=False)
+        elif op in (OpCode.INVALID_SESSION, OpCode.RECONNECT):
+            if op == OpCode.INVALID_SESSION:
+                self._retry_floor = random.uniform(1, 5)
+                if not d:
+                    self._clear_session()
+            self._close_code = 4000
+            if self.ws is not None:
+                await self.ws.close(code=4000)
 
-    def _start_heartbeating(self):
-        self._cleanup_heartbeat()
+    async def _start_heartbeating(self) -> None:
+        await self._cleanup_heartbeat()
         self.last_heartbeat_ack = True
-        
-        async def heartbeat_loop():
-            jitter = self.heartbeat_interval_value * random.random()
-            await asyncio.sleep(jitter / 1000)
-            if self.ws and not self.ws.closed:
-                await self._send_heartbeat()
-            while True:
-                await asyncio.sleep(self.heartbeat_interval_value / 1000)
-                
+
+        async def heartbeat_loop() -> None:
+            interval = self.heartbeat_interval_value / 1000
+            await asyncio.sleep(interval * random.random())
+            while self.ws and not self.ws.closed:
                 if not self.last_heartbeat_ack:
-                    logger.warn('Heartbeat ACK missing. Connection is zombie. Terminating to resume...')
+                    logger.warn("Heartbeat ACK missing; reconnecting.")
                     await self._force_teardown()
-                    break
-                
-                if not self.ws or self.ws.closed:
-                    logger.warn('Heartbeat skipped: WebSocket is not open.')
-                    break
-
-                self.last_heartbeat_ack = False
+                    return
                 await self._send_heartbeat()
+                await asyncio.sleep(interval)
 
-        self.heartbeat_task = asyncio.create_task(heartbeat_loop())
+        self.heartbeat_task = asyncio.create_task(heartbeat_loop(), name="rpc-heartbeat")
 
-    async def _send_heartbeat(self):
-        if not self.ws or self.ws.closed: return
-        await self._send_json({'op': OpCode.HEARTBEAT, 'd': self.sequence})
-        logger.info(f"Heartbeat sent with sequence {self.sequence}.")
+    async def _send_heartbeat(self, track_ack: bool = True) -> None:
+        if track_ack:
+            self.last_heartbeat_ack = False
+        await self._send_json({"op": OpCode.HEARTBEAT, "d": self.sequence})
 
-    async def _identify(self):
-        identify_payload = get_identify_payload(self.token, self.options.properties)
-        await self._send_json({'op': OpCode.IDENTIFY, 'd': identify_payload})
-        logger.info('Identify payload sent.')
+    async def _identify(self) -> None:
+        await self._send_json(
+            {"op": OpCode.IDENTIFY, "d": get_identify_payload(self.token, self.options.properties)}
+        )
 
-    async def _resume(self):
-        if not self.session_id or self.sequence is None:
-            logger.error('Attempted to resume without session ID or sequence. Falling back to identify.')
-            await self._identify()
-            return
-        
-        resume_payload = {
-            'token': self.token,
-            'session_id': self.session_id,
-            'seq': self.sequence,
-        }
-        await self._send_json({'op': OpCode.RESUME, 'd': resume_payload})
-        logger.info('Resume payload sent.')
+    async def _resume(self) -> None:
+        await self._send_json(
+            {
+                "op": OpCode.RESUME,
+                "d": {"token": self.token, "session_id": self.session_id, "seq": self.sequence},
+            }
+        )
 
-    async def send_activity(self, presence: Dict):
-        """Send presence update payload to Gateway."""
-        await self._send_json({'op': OpCode.PRESENCE_UPDATE, 'd': presence})
-        logger.info('Presence update sent.')
+    async def send_activity(self, presence: PresenceUpdatePayload) -> None:
+        """Send presence when ready and retain the latest payload for reconnect replay."""
+        # Cache even while disconnected; the newest state is replayed after READY/RESUMED.
+        self._presence = json.loads(json.dumps(presence))
+        if self._session_ready:
+            await self._send_json({"op": OpCode.PRESENCE_UPDATE, "d": self._presence})
 
-    async def _send_json(self, data: Dict):
+    async def _send_json(self, data: dict[str, Any]) -> None:
         if self.ws and not self.ws.closed:
             try:
                 await self.ws.send_json(data)
-            except Exception:
+            except (aiohttp.ClientError, OSError, RuntimeError):
                 await self._force_teardown()
-        else:
-            logger.warn('Attempted to send data while WebSocket was not open.')
 
-    async def close(self, force: bool = False):
-        """Closes the WebSocket connection."""
-        if force:
-            logger.info('Forcing permanent closure. Reconnects will be disabled.')
-            self.permanent_close = True
-        else:
-            logger.info('Closing connection manually...')
-        
-        if self.listen_task:
-            self.listen_task.cancel()
-        
-        self._cleanup_heartbeat()
-
-        if self.ws:
-            await self.ws.close(code=1000, message=b'Client initiated closure')
-        if self.session:
+    async def _force_teardown(self) -> None:
+        if self.session and not self.session.closed:
             await self.session.close()
 
-    def _cleanup_heartbeat(self):
-        if self.heartbeat_task:
-            self.heartbeat_task.cancel()
-            self.heartbeat_task = None
+    async def close(self, force: bool = False) -> None:
+        """Close the socket and its tasks.
+
+        Args:
+            force: Disable retries even when ``always_reconnect`` is enabled.
+        """
+        if force or not self.options.always_reconnect:
+            self.permanent_close = True
+            if self.listen_task and self.listen_task is not asyncio.current_task():
+                self.listen_task.cancel()
+                try:
+                    await self.listen_task
+                except asyncio.CancelledError:
+                    pass
+        elif self.ws:
+            self._close_code = 1000
+            await self.ws.close(code=1000)
+        await self._force_teardown()
+
+    async def _cleanup_heartbeat(self) -> None:
+        task, self.heartbeat_task = self.heartbeat_task, None
+        if task and task is not asyncio.current_task():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     def _should_reconnect(self, code: int) -> bool:
-        fatal_error_codes = [4004, 4010, 4011, 4013, 4014]
-        if code in fatal_error_codes:
-            logger.error(f"Fatal WebSocket error received (code: {code}). Will not reconnect.")
-            return False
-        if self.options.always_reconnect:
-            return True
-        return code != 1000
+        return code not in self.FATAL_CODES and (self.options.always_reconnect or code != 1000)

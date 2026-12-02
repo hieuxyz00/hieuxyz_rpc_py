@@ -1,5 +1,6 @@
 from enum import IntEnum
 
+
 class OpCode(IntEnum):
     DISPATCH = 0
     HEARTBEAT = 1

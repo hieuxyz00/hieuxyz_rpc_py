@@ -1,30 +1,49 @@
 import asyncio
-from typing import Optional, List, Dict, Any
+from collections.abc import Callable
+from typing import Any
+
 from . import __VERSION__
 from .gateway.discord_websocket import DiscordWebSocket, DiscordWebSocketOptions
+from .gateway.entities.identify import ClientProperties
+from .gateway.entities.types import DiscordUser, PresenceStatus, UserFlags
 from .rpc.hieuxyz_rpc import HieuxyzRPC
 from .rpc.image_service import ImageService
 from .utils.logger import logger
-from .gateway.entities.identify import ClientProperties
-from .gateway.entities.types import UserFlags
 
 
 class ClientOptions:
-    """Option to initialize Client."""
+    """Options to initialize Client.
+
+    Args:
+        token: Discord user authentication token.
+        api_base_url: Override the image upload/proxy service.
+        always_reconnect: Retry normal closes as well as transient failures.
+        properties: OS, browser and device used during identification.
+        connection_timeout: Per-attempt deadline through READY/RESUMED, in milliseconds.
+        gateway_url: Gateway endpoint; defaults to wss://gateway.discord.gg/.
+        reconnect_delay: Initial retry delay, in seconds (default 5).
+        max_reconnect_delay: Retry-delay cap, in seconds (default 60).
+    """
 
     def __init__(
         self,
         token: str,
-        api_base_url: Optional[str] = None,
+        api_base_url: str | None = None,
         always_reconnect: bool = False,
-        properties: Optional[ClientProperties] = None,
+        properties: ClientProperties | None = None,
         connection_timeout: int = 30000,
+        gateway_url: str = "wss://gateway.discord.gg/",
+        reconnect_delay: float = 5.0,
+        max_reconnect_delay: float = 60.0,
     ):
         self.token = token
         self.api_base_url = api_base_url
         self.always_reconnect = always_reconnect
         self.properties = properties
         self.connection_timeout = connection_timeout
+        self.gateway_url = gateway_url
+        self.reconnect_delay = reconnect_delay
+        self.max_reconnect_delay = max_reconnect_delay
 
 
 class Client:
@@ -43,13 +62,17 @@ class Client:
                 always_reconnect=options.always_reconnect,
                 properties=options.properties,
                 connection_timeout=options.connection_timeout,
+                gateway_url=options.gateway_url,
+                reconnect_delay=options.reconnect_delay,
+                max_reconnect_delay=options.max_reconnect_delay,
             ),
         )
-        self.rpcs: List[HieuxyzRPC] = []
-        self.user: Optional[Dict] = None
+        self.rpcs: list[HieuxyzRPC] = []
+        self.user: DiscordUser | None = None
+        self._send_lock = asyncio.Lock()
         self.rpc = self.create_rpc()
         self._print_about()
-        self.formatters = {
+        self.formatters: dict[str, Callable[[Any, dict[str, Any]], str]] = {
             "email": lambda val, _: "\x1b[90m<Hidden>\x1b[0m" if val else "null",
             "phone": lambda val, _: "\x1b[90m<Hidden>\x1b[0m" if val else "null",
             "avatar": self._format_avatar,
@@ -58,9 +81,7 @@ class Client:
                 f'"{val}" (\x1b[34mhttps://cdn.discordapp.com/avatar-decoration-presets/{val}.png\x1b[0m)'
             ),
             "accent_color": lambda val, _: (
-                f"{val} (\x1b[33m#{hex(val)[2:].zfill(6).upper()}\x1b[0m)"
-                if val
-                else "null"
+                f"{val} (\x1b[33m#{hex(val)[2:].zfill(6).upper()}\x1b[0m)" if val else "null"
             ),
             "banner_color": lambda val, _: f"\x1b[33m{val}\x1b[0m" if val else "null",
             "expires_at": lambda val, _: f"{val} ({val})" if val else "Never",
@@ -73,7 +94,7 @@ class Client:
     def create_rpc(self) -> HieuxyzRPC:
         """Create a new RPC instance."""
 
-        async def _on_update():
+        async def _on_update() -> None:
             await self._send_all_activities()
 
         new_rpc = HieuxyzRPC(self.image_service, _on_update)
@@ -88,14 +109,17 @@ class Client:
             loop = asyncio.get_running_loop()
             loop.create_task(self._send_all_activities())
 
-    async def _send_all_activities(self):
+    async def _send_all_activities(self) -> None:
+        """Aggregate all builders and serialize presence updates to the gateway."""
+        async with self._send_lock:
+            await self._send_current_activities()
+
+    async def _send_current_activities(self) -> None:
         """Aggregates activities from all RPC instances and sends them to Discord."""
-        potential_activities = await asyncio.gather(
-            *(rpc.build_activity() for rpc in self.rpcs)
-        )
+        potential_activities = await asyncio.gather(*(rpc.build_activity() for rpc in self.rpcs))
         activities = [a for a in potential_activities if a is not None]
 
-        status = "online"
+        status: PresenceStatus = "online"
         for i in range(len(self.rpcs) - 1, -1, -1):
             if self.rpcs[i].current_status:
                 status = self.rpcs[i].current_status
@@ -105,7 +129,7 @@ class Client:
             {"since": 0, "activities": activities, "status": status, "afk": True}
         )
 
-    def _print_about(self):
+    def _print_about(self) -> None:
         version = __VERSION__
         print(f"""
   _     _                               
@@ -119,7 +143,7 @@ class Client:
   Developed by: hieuxyz
         """)
 
-    async def run(self) -> Dict:
+    async def run(self) -> DiscordUser:
         """Connect to Discord Gateway."""
         await self.websocket.connect()
         logger.info("Waiting for Discord session to be ready...")
@@ -129,44 +153,46 @@ class Client:
         logger.info("Client is ready to send Rich Presence updates.")
         return user
 
-    def close(self, force: bool = False):
-        """Close the connection to Discord Gateway."""
+    def close(self, force: bool = False) -> asyncio.Task[None]:
+        """Schedule gateway/HTTP shutdown and return a task that can be awaited.
+
+        Set ``force=True`` to cancel reconnects; await the returned task before
+        closing the event loop to release sockets and the image HTTP session.
+        """
         for rpc in self.rpcs:
             rpc.destroy()
 
-        asyncio.create_task(self.websocket.close(force))
+        async def shutdown() -> None:
+            await self.websocket.close(force)
+            await self.image_service.close()
 
-    def _format_avatar(self, val, parent):
+        return asyncio.create_task(shutdown())
+
+    def _format_avatar(self, val: str | None, parent: dict[str, Any]) -> str:
         if not val:
             return "null"
         ext = "gif" if val.startswith("a_") else "png"
         user_id = parent.get("id")
-        url = (
-            f"https://cdn.discordapp.com/avatars/{user_id}/{val}.{ext}"
-            if user_id
-            else ""
-        )
-        return f'"{val}" {f"(\x1b[34m{url}\x1b[0m)" if url else ""}'
+        url = f"https://cdn.discordapp.com/avatars/{user_id}/{val}.{ext}" if user_id else ""
+        suffix = f"(\x1b[34m{url}\x1b[0m)" if url else ""
+        return f'"{val}" {suffix}'
 
-    def _format_banner(self, val, parent):
+    def _format_banner(self, val: str | None, parent: dict[str, Any]) -> str:
         if not val:
             return "null"
         ext = "gif" if val.startswith("a_") else "png"
         user_id = parent.get("id")
-        url = (
-            f"https://cdn.discordapp.com/banners/{user_id}/{val}.{ext}"
-            if user_id
-            else ""
-        )
-        return f'"{val}" {f"(\x1b[34m{url}\x1b[0m)" if url else ""}'
+        url = f"https://cdn.discordapp.com/banners/{user_id}/{val}.{ext}" if user_id else ""
+        suffix = f"(\x1b[34m{url}\x1b[0m)" if url else ""
+        return f'"{val}" {suffix}'
 
-    def _format_premium_type(self, val, _):
+    def _format_premium_type(self, val: int | None, _: dict[str, Any]) -> str:
         if val is None:
             return "null"
         map_types = {0: "None", 1: "Classic", 2: "Nitro", 3: "Basic"}
         return f"{val} (\x1b[32m{map_types.get(val, 'Unknown')}\x1b[0m)"
 
-    def _format_flags(self, flags: int) -> str:
+    def _format_flags(self, flags: int | None) -> str:
         if flags is None:
             return "0"
         flag_names = []
@@ -196,7 +222,7 @@ class Client:
             flag_names.append("ActiveDev")
         return f"{flags} \x1b[36m[{', '.join(flag_names) if flag_names else 'None'}]\x1b[0m"
 
-    def _print_dynamic_tree(self, obj: Any, prefix: str = ""):
+    def _print_dynamic_tree(self, obj: Any, prefix: str = "") -> None:
         if isinstance(obj, dict):
             entries = list(obj.items())
             for index, (key, value) in enumerate(entries):
@@ -220,16 +246,14 @@ class Client:
                     if key in self.formatters:
                         try:
                             display_value = self.formatters[key](value, obj)
-                        except:
+                        except Exception:
                             display_value = str(value)
                     else:
                         if isinstance(value, str):
                             display_value = f'"\x1b[32m{value}\x1b[0m"'
                         elif isinstance(value, bool):
                             display_value = (
-                                "\x1b[32mtrue\x1b[0m"
-                                if value
-                                else "\x1b[31mfalse\x1b[0m"
+                                "\x1b[32mtrue\x1b[0m" if value else "\x1b[31mfalse\x1b[0m"
                             )
                         elif isinstance(value, (int, float)):
                             display_value = f"\x1b[33m{value}\x1b[0m"
@@ -238,6 +262,6 @@ class Client:
                 if not is_object_node:
                     print(f"{prefix}{connector}{key}: {display_value}")
 
-    def _log_user_profile(self, user: Dict):
+    def _log_user_profile(self, user: DiscordUser) -> None:
         logger.info("-> User Data:")
         self._print_dynamic_tree(user)

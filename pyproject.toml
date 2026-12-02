@@ -1,10 +1,15 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = [
+    "setuptools>=84.2.1",
+    "wheel>=0.48.0",
+    "mypy>=1.20.2,<2",
+    "aiohttp>=3.14.5,<4",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hieuxyz-rpc"
-version = "0.0.3"
+version = "0.0.4"
 description = "A powerful Discord Rich Presence library for Python"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,8 +19,11 @@ authors = [
 ]
 keywords = ["discord", "rpc", "rich-presence", "wrapper", "api"]
 dependencies = [
-    "aiohttp>=3.9.0",
+    "aiohttp>=3.14.5,<4",
 ]
+
+[project.optional-dependencies]
+examples = ["python-dotenv>=1.2.4,<2"]
 
 [project.urls]
 "Homepage" = "https://github.com/hieuxyz00/hieuxyz_rpc_py"
@@ -23,3 +31,21 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+hieuxyz_rpc = ["py.typed"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+strict = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+
+[tool.ruff.format]
+quote-style = "double"

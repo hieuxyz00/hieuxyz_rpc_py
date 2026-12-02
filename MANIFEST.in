@@ -4,3 +4,7 @@ include requirements.txt
 graft src
 global-exclude __pycache__
 global-exclude *.py[co]
+include docs/api.md
+include src/hieuxyz_rpc/py.typed
+prune tests
+exclude docs/development.md
